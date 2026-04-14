@@ -7,10 +7,19 @@
 #include <iostream>
 #include <map>
 
+extern "C" {
+#include "softfloat.h"
+}
+
 namespace {
 constexpr uint32_t kRamBase = 0x80000000u;
 constexpr uint32_t kRamUpperBound = 0xC0000000u;
 constexpr uint32_t kRamSizeBytes = kRamUpperBound - kRamBase;
+constexpr uint32_t kOpcodeFloat = 0b1010011;
+constexpr uint32_t kOpcodeFmadd = 0b1000011;
+constexpr uint32_t kOpcodeFmsub = 0b1000111;
+constexpr uint32_t kOpcodeFnmsub = 0b1001011;
+constexpr uint32_t kOpcodeFnmadd = 0b1001111;
 
 [[noreturn]] void mem_oob_fatal(const char *op, uint32_t addr, uint32_t size) {
   std::cerr << "[RefCPU] " << op << " out-of-bounds: addr=0x" << std::hex
@@ -38,6 +47,127 @@ inline bool is_ram_range(uint32_t addr, uint32_t size) {
   const uint64_t end =
       static_cast<uint64_t>(addr) + static_cast<uint64_t>(size) - 1;
   return end < kRamUpperBound;
+}
+
+static inline float32_t to_f32(uint32_t v) {
+  float32_t f;
+  f.v = v;
+  return f;
+}
+
+static inline uint32_t from_f32(float32_t f) { return f.v; }
+
+static inline bool is_nan(uint32_t v) {
+  return ((v & 0x7F800000) == 0x7F800000) && ((v & 0x007FFFFF) != 0);
+}
+
+static inline bool is_snan(uint32_t v) {
+  return is_nan(v) && !((v >> 22) & 1);
+}
+
+uint32_t f32_min_riscv(uint32_t a, uint32_t b) {
+  if (is_snan(a) || is_snan(b)) {
+    softfloat_exceptionFlags |= softfloat_flag_invalid;
+  }
+
+  bool a_nan = is_nan(a);
+  bool b_nan = is_nan(b);
+
+  if (a_nan && b_nan) {
+    return 0x7fc00000;
+  }
+  if (a_nan) {
+    return b;
+  }
+  if (b_nan) {
+    return a;
+  }
+
+  float32_t fa = to_f32(a);
+  float32_t fb = to_f32(b);
+
+  if (f32_lt(fa, fb)) {
+    return a;
+  }
+  if (f32_lt(fb, fa)) {
+    return b;
+  }
+
+  return a | b;
+}
+
+uint32_t f32_max_riscv(uint32_t a, uint32_t b) {
+  if (is_snan(a) || is_snan(b)) {
+    softfloat_exceptionFlags |= softfloat_flag_invalid;
+  }
+
+  bool a_nan = is_nan(a);
+  bool b_nan = is_nan(b);
+
+  if (a_nan && b_nan) {
+    return 0x7fc00000;
+  }
+  if (a_nan) {
+    return b;
+  }
+  if (b_nan) {
+    return a;
+  }
+
+  float32_t fa = to_f32(a);
+  float32_t fb = to_f32(b);
+
+  if (f32_lt(fa, fb)) {
+    return b;
+  }
+  if (f32_lt(fb, fa)) {
+    return a;
+  }
+
+  return a & b;
+}
+
+uint32_t f32_classify(float32_t f) {
+  uint32_t bits = from_f32(f);
+  uint32_t sign = (bits >> 31) & 1;
+  uint32_t exp = (bits >> 23) & 0xFF;
+  uint32_t mant = bits & 0x7FFFFF;
+
+  bool is_subnormal = (exp == 0) && (mant != 0);
+  bool is_zero = (exp == 0) && (mant == 0);
+  bool is_inf = (exp == 0xFF) && (mant == 0);
+  bool value_is_nan = (exp == 0xFF) && (mant != 0);
+  bool value_is_snan = value_is_nan && !((mant >> 22) & 1);
+  bool value_is_qnan = value_is_nan && ((mant >> 22) & 1);
+
+  uint32_t res = 0;
+
+  if (is_inf && sign) {
+    res |= (1 << 0);
+  } else if (!is_inf && !is_zero && !value_is_nan && !is_subnormal && sign) {
+    res |= (1 << 1);
+  } else if (is_subnormal && sign) {
+    res |= (1 << 2);
+  } else if (is_zero && sign) {
+    res |= (1 << 3);
+  } else if (is_zero && !sign) {
+    res |= (1 << 4);
+  } else if (is_subnormal && !sign) {
+    res |= (1 << 5);
+  } else if (!is_inf && !is_zero && !value_is_nan && !is_subnormal && !sign) {
+    res |= (1 << 6);
+  } else if (is_inf && !sign) {
+    res |= (1 << 7);
+  }
+
+  if (value_is_snan) {
+    res |= (1 << 8);
+  }
+  if (value_is_qnan) {
+    res |= (1 << 9);
+  }
+
+  return res;
 }
 } // namespace
 
@@ -118,6 +248,8 @@ void Ref_cpu::init(uint32_t reset_pc, const char *image, uint32_t size) {
   state.reserve_valid = false;
   state.reserve_addr = 0;
   sim_time = 0;
+  sim_end = false;
+  uart_print = false;
   difftest_started = false;
 }
 
@@ -527,6 +659,7 @@ void Ref_cpu::RISCV() {
 
   if (Instruction == INST_EBREAK) {
     uint32_t exit_code = state.gpr[10]; // a0
+    state.pc += 4;
     std::cout << "ebreak signal received. code = 0x" << std::hex << exit_code
               << std::dec << std::endl;
     std::cout << "total_sim_time: " << sim_time << std::endl;
@@ -648,10 +781,198 @@ void Ref_cpu::RISCV() {
     RV32CSR();
   } else if (opcode == number_11_opcode_lrw) {
     RV32A();
+  } else if (opcode == kOpcodeFloat || opcode == kOpcodeFmadd ||
+             opcode == kOpcodeFmsub || opcode == kOpcodeFnmsub ||
+             opcode == kOpcodeFnmadd) {
+    RV32Zfinx();
   } else {
     RV32IM();
   }
   state.gpr[0] = 0;
+}
+
+void Ref_cpu::RV32Zfinx() {
+  uint32_t next_pc = state.pc + 4;
+  uint32_t opcode = BITS(Instruction, 6, 0);
+  uint32_t rd = BITS(Instruction, 11, 7);
+  uint32_t funct3 = BITS(Instruction, 14, 12);
+  uint32_t rs1 = BITS(Instruction, 19, 15);
+  uint32_t rs2 = BITS(Instruction, 24, 20);
+  uint32_t funct7 = BITS(Instruction, 31, 25);
+  uint32_t rs3 = BITS(Instruction, 31, 27);
+
+  uint32_t val_rs1 = state.gpr[rs1];
+  uint32_t val_rs2 = state.gpr[rs2];
+  uint32_t val_rs3 = state.gpr[rs3];
+
+  uint8_t rm = funct3;
+  if (rm == 7) {
+    rm = 0;
+  }
+
+  switch (rm) {
+  case 0:
+    softfloat_roundingMode = softfloat_round_near_even;
+    break;
+  case 1:
+    softfloat_roundingMode = softfloat_round_minMag;
+    break;
+  case 2:
+    softfloat_roundingMode = softfloat_round_min;
+    break;
+  case 3:
+    softfloat_roundingMode = softfloat_round_max;
+    break;
+  case 4:
+    softfloat_roundingMode = softfloat_round_near_maxMag;
+    break;
+  default:
+    illegal_exception = true;
+    return;
+  }
+
+  softfloat_exceptionFlags = 0;
+
+  float32_t f_rs1 = to_f32(val_rs1);
+  float32_t f_rs2 = to_f32(val_rs2);
+  float32_t f_rs3 = to_f32(val_rs3);
+  float32_t f_res;
+  uint32_t i_res = 0;
+  bool write_rd = true;
+
+  switch (opcode) {
+  case kOpcodeFloat:
+    switch (funct7) {
+    case 0x00:
+      f_res = f32_add(f_rs1, f_rs2);
+      i_res = from_f32(f_res);
+      break;
+    case 0x04:
+      f_res = f32_sub(f_rs1, f_rs2);
+      i_res = from_f32(f_res);
+      break;
+    case 0x08:
+      f_res = f32_mul(f_rs1, f_rs2);
+      i_res = from_f32(f_res);
+      break;
+    case 0x0C:
+      f_res = f32_div(f_rs1, f_rs2);
+      i_res = from_f32(f_res);
+      break;
+    case 0x2C:
+      if (rs2 != 0) {
+        illegal_exception = true;
+        return;
+      }
+      f_res = f32_sqrt(f_rs1);
+      i_res = from_f32(f_res);
+      break;
+    case 0x10:
+      if (funct3 == 0) {
+        i_res = (val_rs1 & ~0x80000000u) | (val_rs2 & 0x80000000u);
+      } else if (funct3 == 1) {
+        i_res = (val_rs1 & ~0x80000000u) | (~val_rs2 & 0x80000000u);
+      } else if (funct3 == 2) {
+        i_res = val_rs1 ^ (val_rs2 & 0x80000000u);
+      } else {
+        illegal_exception = true;
+        return;
+      }
+      goto skip_flags_update;
+    case 0x50:
+      if (funct3 == 2) {
+        i_res = f32_eq(f_rs1, f_rs2);
+      } else if (funct3 == 1) {
+        i_res = f32_lt(f_rs1, f_rs2);
+      } else if (funct3 == 0) {
+        i_res = f32_le(f_rs1, f_rs2);
+      } else {
+        illegal_exception = true;
+        return;
+      }
+      break;
+    case 0x14:
+      if (funct3 == 0) {
+        i_res = f32_min_riscv(val_rs1, val_rs2);
+      } else if (funct3 == 1) {
+        i_res = f32_max_riscv(val_rs1, val_rs2);
+      } else {
+        illegal_exception = true;
+        return;
+      }
+      break;
+    case 0x60:
+      if (rs2 == 0) {
+        i_res = static_cast<uint32_t>(
+            f32_to_i32(f_rs1, softfloat_roundingMode, true));
+      } else if (rs2 == 1) {
+        i_res = f32_to_ui32(f_rs1, softfloat_roundingMode, true);
+      } else {
+        illegal_exception = true;
+        return;
+      }
+      break;
+    case 0x68:
+      if (rs2 == 0) {
+        f_res = i32_to_f32(static_cast<int32_t>(val_rs1));
+      } else if (rs2 == 1) {
+        f_res = ui32_to_f32(val_rs1);
+      } else {
+        illegal_exception = true;
+        return;
+      }
+      i_res = from_f32(f_res);
+      break;
+    case 0x70:
+      if (funct3 == 0) {
+        illegal_exception = true;
+        return;
+      } else if (funct3 == 1) {
+        i_res = f32_classify(f_rs1);
+      } else {
+        illegal_exception = true;
+        return;
+      }
+      break;
+    default:
+      illegal_exception = true;
+      return;
+    }
+    break;
+  case kOpcodeFmadd:
+    f_res = f32_mulAdd(f_rs1, f_rs2, f_rs3);
+    i_res = from_f32(f_res);
+    break;
+  case kOpcodeFmsub: {
+    float32_t f_neg_rs3 = to_f32(val_rs3 ^ 0x80000000u);
+    f_res = f32_mulAdd(f_rs1, f_rs2, f_neg_rs3);
+    i_res = from_f32(f_res);
+    break;
+  }
+  case kOpcodeFnmsub: {
+    float32_t f_neg_rs1 = to_f32(val_rs1 ^ 0x80000000u);
+    f_res = f32_mulAdd(f_neg_rs1, f_rs2, f_rs3);
+    i_res = from_f32(f_res);
+    break;
+  }
+  case kOpcodeFnmadd: {
+    float32_t f_neg_rs1 = to_f32(val_rs1 ^ 0x80000000u);
+    float32_t f_neg_rs3 = to_f32(val_rs3 ^ 0x80000000u);
+    f_res = f32_mulAdd(f_neg_rs1, f_rs2, f_neg_rs3);
+    i_res = from_f32(f_res);
+    break;
+  }
+  default:
+    illegal_exception = true;
+    return;
+  }
+
+skip_flags_update:
+  if (write_rd && rd != 0) {
+    state.gpr[rd] = i_res;
+  }
+
+  state.pc = next_pc;
 }
 
 void Ref_cpu::RV32CSR() {
@@ -1460,7 +1781,9 @@ void Ref_cpu::store_data() {
     char temp;
     temp = wdata & 0x000000ff;
     store_word(0x10000000, load_word(0x10000000) & 0xffffff00);
-    std::cout << temp;
+    if (uart_print) {
+      std::cout << temp;
+    }
   }
 
   if (p_addr == 0x10000001 && (state.store_data & 0x000000ff) == 7) {

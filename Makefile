@@ -1,6 +1,6 @@
 CXX = g++
 CXXSRC = $(wildcard *.cpp)
-CXXINCLUDE = -I./include -I./lib/include/
+CXXINCLUDE = -I./include -I./lib/include/ -I../libs/include/
 CXXFLAGS = -O3 -march=native -funroll-loops -mtune=native -std=c++20 -flto
 LDFLAGS = -lz -L./lib -lriscv -lfesvr -Wl,-rpath,./lib
 GDB_FLAGS = -g -march=native

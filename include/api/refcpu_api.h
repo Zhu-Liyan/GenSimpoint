@@ -41,7 +41,23 @@ typedef struct {
     bool store;
     uint32_t store_addr;
     uint32_t store_data;
+    uint32_t store_strb;
+    bool reserve_valid;
+    uint32_t reserve_addr;
 } RefCpuState;
+
+typedef struct {
+    bool is_br;
+    bool br_taken;
+    bool is_exception;
+    bool is_csr;
+    bool is_io;
+    bool sim_end;
+    uint32_t instruction;
+    bool page_fault_inst;
+    bool page_fault_load;
+    bool page_fault_store;
+} RefCpuStepInfo;
 
 // Get the current architectural state
 void refcpu_get_state(RefCpuContext* ctx, RefCpuState* state);
@@ -66,6 +82,21 @@ void refcpu_sync_ram_from_dut(RefCpuContext* ctx, const uint32_t* pmem_ram_ptr, 
 
 // Inject a 4-byte IO word from DUT to the RefCpu
 void refcpu_seed_ref_io_from_backing(RefCpuContext* ctx, uint32_t addr, uint32_t data);
+
+// Clear all seeded IO words.
+void refcpu_clear_io_words(RefCpuContext* ctx);
+
+// Read a 4-byte word through the RefCpu memory/IO accessor.
+uint32_t refcpu_load_word(RefCpuContext* ctx, uint32_t addr);
+
+// Query the most recent single-step sideband needed by frontend oracle.
+void refcpu_get_step_info(RefCpuContext* ctx, RefCpuStepInfo* info);
+
+// Control whether UART stores performed by the RefCpu are printed.
+void refcpu_set_uart_print(RefCpuContext* ctx, bool enable);
+
+// Clear sim_end after a frontend refetch.
+void refcpu_set_sim_end(RefCpuContext* ctx, bool sim_end);
 
 #ifdef __cplusplus
 }

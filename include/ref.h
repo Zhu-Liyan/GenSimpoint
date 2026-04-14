@@ -168,10 +168,10 @@ typedef struct CPU_state {
 class Ref_cpu {
 public:
   ~Ref_cpu();
-  uint32_t *memory;
+  uint32_t *memory = nullptr;
   std::unordered_map<uint32_t, uint32_t> io_words;
-  uint32_t ram_size;
-  uint32_t Instruction;
+  uint32_t ram_size = 0;
+  uint32_t Instruction = 0;
   CPU_state state;
   uint8_t privilege;
   bool asy;
@@ -194,6 +194,7 @@ public:
   bool is_csr;
 
   bool sim_end;
+  bool uart_print = false;
   uint64_t sim_time;
   bool is_io;
   int io_reg_idx;
@@ -205,6 +206,7 @@ public:
   void RISCV();
   void FORCE_INLINE RV32IM();
   void FORCE_INLINE RV32A();
+  void FORCE_INLINE RV32Zfinx();
   void FORCE_INLINE RV32CSR();
   void exception(uint32_t trap_val);
   void store_data();
